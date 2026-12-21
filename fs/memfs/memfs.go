@@ -52,6 +52,7 @@ type node struct {
 	content *fileContent // file & lazy after materialization
 	target  string       // symlink
 	lazy    func(context.Context) ([]byte, error)
+	size    int64 // known size for unmaterialized lazy nodes
 	parent  *node
 	name    string
 	entries map[string]*node // dir
@@ -97,6 +98,17 @@ func (m *FS) SetMaxBytes(limit int64) error {
 	return nil
 }
 
+// SetContext sets the default context passed to lazy file providers.
+// Call it during setup rather than per-request on a shared FS.
+func (m *FS) SetContext(ctx context.Context) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	m.fsCtx = ctx
+}
+
 // Seed loads the given FileInit map into the FS, creating parent
 // directories as needed. It is intended for use by the gobash New()
 // constructor when honoring BashOptions.Files.
@@ -133,7 +145,7 @@ func (m *FS) Seed(files map[string]gobashfs.FileInit) error {
 			continue
 		}
 		if init.Lazy != nil {
-			if err := m.installLazy(clean, init.Lazy, mode); err != nil {
+			if err := m.installLazy(clean, init.Lazy, init.Size, mode); err != nil {
 				return err
 			}
 			continue
@@ -145,7 +157,7 @@ func (m *FS) Seed(files map[string]gobashfs.FileInit) error {
 	return nil
 }
 
-func (m *FS) installLazy(p string, lazy func(context.Context) ([]byte, error), mode os.FileMode) error {
+func (m *FS) installLazy(p string, lazy func(context.Context) ([]byte, error), size int64, mode os.FileMode) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	parent, name, err := m.lookupParent(p, true)
@@ -159,6 +171,7 @@ func (m *FS) installLazy(p string, lazy func(context.Context) ([]byte, error), m
 		mtime:  now,
 		atime:  now,
 		lazy:   lazy,
+		size:   size,
 		parent: parent,
 		name:   name,
 	}
@@ -376,12 +389,24 @@ func (m *FS) OpenFile(name string, flag int, perm os.FileMode) (gobashfs.File, e
 		}
 		parent.entries[base] = n
 	}
-	// Materialize lazy node on first open.
+	truncWrite := flag&os.O_TRUNC != 0 && flag&(os.O_WRONLY|os.O_RDWR) != 0
 	if n.kind == kindLazy {
-		if err := m.materializeLazy(n); err != nil {
+		if truncWrite {
+			n.kind = kindFile
+			n.content = &fileContent{}
+			n.lazy = nil
+			n.size = 0
+			n.mtime = time.Now()
+		} else if err := m.materializeLazyLocked(n); err != nil {
 			m.mu.Unlock()
 			return nil, gobashfs.PathError("open", name, err)
 		}
+	} else if truncWrite && n.kind == kindFile {
+		n.content.mu.Lock()
+		m.usedBytes -= int64(len(n.content.data))
+		n.content.data = n.content.data[:0]
+		n.content.mu.Unlock()
+		n.mtime = time.Now()
 	}
 	if n.kind == kindDir {
 		// Opening a directory for reading is allowed (returns 0 bytes);
@@ -392,13 +417,6 @@ func (m *FS) OpenFile(name string, flag int, perm os.FileMode) (gobashfs.File, e
 		}
 		m.mu.Unlock()
 		return &dirHandle{n: n}, nil
-	}
-	if flag&os.O_TRUNC != 0 && (flag&(os.O_WRONLY|os.O_RDWR) != 0) {
-		n.content.mu.Lock()
-		m.usedBytes -= int64(len(n.content.data))
-		n.content.data = n.content.data[:0]
-		n.content.mu.Unlock()
-		n.mtime = time.Now()
 	}
 	m.mu.Unlock()
 	h := &fileHandle{
@@ -413,13 +431,35 @@ func (m *FS) OpenFile(name string, flag int, perm os.FileMode) (gobashfs.File, e
 	return h, nil
 }
 
-func (m *FS) materializeLazy(n *node) error {
+func (m *FS) isAttachedLocked(n *node) bool {
+	for cur := n; cur != m.root; cur = cur.parent {
+		if cur == nil || cur.parent == nil || cur.parent.entries[cur.name] != cur {
+			return false
+		}
+	}
+	return true
+}
+
+// materializeLazyLocked drops m.mu while calling n.lazy and re-acquires it
+// before committing content. Returns iofs.ErrNotExist if n was unlinked
+// while unlocked.
+func (m *FS) materializeLazyLocked(n *node) error {
 	if n.kind != kindLazy {
 		return nil
 	}
-	data, err := n.lazy(m.fsCtx)
+	lazyFn := n.lazy
+	ctx := m.fsCtx
+	m.mu.Unlock()
+	data, err := lazyFn(ctx)
+	m.mu.Lock()
 	if err != nil {
 		return err
+	}
+	if !m.isAttachedLocked(n) {
+		return iofs.ErrNotExist
+	}
+	if n.kind != kindLazy {
+		return nil
 	}
 	if m.maxBytes >= 0 && int64(len(data)) > m.maxBytes-m.usedBytes {
 		return errors.New("filesystem byte budget exceeded")
@@ -428,6 +468,7 @@ func (m *FS) materializeLazy(n *node) error {
 	n.kind = kindFile
 	n.content = &fileContent{data: data}
 	n.lazy = nil
+	n.size = 0
 	return nil
 }
 
@@ -659,7 +700,7 @@ func (m *FS) Link(oldpath, newpath string) error {
 		return gobashfs.PathError("link", oldpath, gobashfs.ErrIsDirectory)
 	}
 	if src.kind == kindLazy {
-		if err := m.materializeLazy(src); err != nil {
+		if err := m.materializeLazyLocked(src); err != nil {
 			return gobashfs.PathError("link", oldpath, err)
 		}
 	}
@@ -856,7 +897,7 @@ func newFileInfo(n *node) os.FileInfo {
 		fi.size = int64(len(n.target))
 		fi.mode |= os.ModeSymlink
 	case kindLazy:
-		// Size is 0 until materialized; cheap, deterministic answer.
+		fi.size = n.size
 	}
 	return fi
 }

@@ -68,7 +68,9 @@ type File interface {
 type FileInit struct {
 	Content []byte
 	Lazy    func(ctx context.Context) ([]byte, error)
-	Mode    os.FileMode
+	// Size is the reported file size for unmaterialized Lazy entries.
+	Size int64
+	Mode os.FileMode
 	// Dir signals that the entry is a directory rather than a file.
 	// The directory is created (recursively) with Mode (0o755 if zero).
 	Dir bool
