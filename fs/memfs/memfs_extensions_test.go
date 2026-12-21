@@ -5,6 +5,8 @@ import (
 	"errors"
 	iofs "io/fs"
 	"math"
+	"os"
+	"slices"
 	"sync"
 	"testing"
 
@@ -270,5 +272,73 @@ func TestProtectedPaths(t *testing.T) {
 	m.SetProtectedPaths()
 	if err := m.Remove("/workspace/nested"); err != nil {
 		t.Fatalf("Remove after clearing protection err = %v", err)
+	}
+}
+
+func TestChangeTracking(t *testing.T) {
+	t.Parallel()
+
+	m := New()
+	err := m.Seed(map[string]gobashfs.FileInit{
+		"/workspace/a.txt": {Content: []byte("a")},
+		"/workspace/b.txt": {Content: []byte("b")},
+		"/workspace/c.txt": {Content: []byte("c")},
+		"/workspace/r.txt": {Content: []byte("r")},
+	})
+	if err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	m.ResetChanges()
+
+	// Empty dir and /tmp writes should not show up under /workspace.
+	if err := m.MkdirAll("/workspace/empty", 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := m.MkdirAll("/tmp", 0o755); err != nil {
+		t.Fatalf("MkdirAll /tmp: %v", err)
+	}
+	if err := m.WriteFile("/tmp/scratch", []byte("x"), 0o644); err != nil {
+		t.Fatalf("WriteFile /tmp: %v", err)
+	}
+
+	// Opening an existing file O_RDWR without writing must not mark it written.
+	rf, err := m.OpenFile("/workspace/r.txt", os.O_RDWR, 0o644)
+	if err != nil {
+		t.Fatalf("OpenFile O_RDWR: %v", err)
+	}
+	_ = rf.Close()
+
+	if ch := m.Changes("/workspace"); len(ch.Written) != 0 || len(ch.Deleted) != 0 {
+		t.Fatalf("unexpected changes: %+v", ch)
+	}
+
+	// Edit a.txt, delete b.txt, rename c.txt -> d.txt, create e.txt.
+	f, err := m.OpenFile("/workspace/a.txt", os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+	if _, err := f.Write([]byte("2")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	_ = f.Close()
+
+	if err := m.Remove("/workspace/b.txt"); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	if err := m.Rename("/workspace/c.txt", "/workspace/d.txt"); err != nil {
+		t.Fatalf("Rename: %v", err)
+	}
+	if err := m.WriteFile("/workspace/e.txt", []byte("e"), 0o644); err != nil {
+		t.Fatalf("WriteFile e: %v", err)
+	}
+
+	got := m.Changes("/workspace")
+	wantWritten := []string{"/workspace/a.txt", "/workspace/d.txt", "/workspace/e.txt"}
+	wantDeleted := []string{"/workspace/b.txt", "/workspace/c.txt"}
+	if !slices.Equal(got.Written, wantWritten) {
+		t.Fatalf("Written = %v, want %v", got.Written, wantWritten)
+	}
+	if !slices.Equal(got.Deleted, wantDeleted) {
+		t.Fatalf("Deleted = %v, want %v", got.Deleted, wantDeleted)
 	}
 }

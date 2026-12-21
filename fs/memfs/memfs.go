@@ -16,6 +16,7 @@ import (
 	iofs "io/fs"
 	"os"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -82,6 +83,12 @@ func (b *ByteBudget) Release(n int64) {
 	}
 }
 
+// Changes records file paths created/modified or deleted since ResetChanges.
+type Changes struct {
+	Written []string
+	Deleted []string
+}
+
 // fileContent is the byte slice + metadata shared by all hard links to
 // the same underlying file. A separate type lets us share it by pointer
 // so writes through any link path become visible at every other link.
@@ -127,6 +134,8 @@ type FS struct {
 	usedBytes    int64
 	sharedBudget *ByteBudget
 	protected    map[string]struct{}
+	writtenPaths map[string]struct{}
+	deletedPaths map[string]struct{}
 }
 
 // New constructs an empty FS with a single root directory at "/".
@@ -278,6 +287,80 @@ func (m *FS) affectsProtectedLocked(clean string, includeDescendants bool) bool 
 		return false
 	}
 	return matches(gobashfs.Join(absPath(parent), base))
+}
+
+// ResetChanges enables mutation tracking and clears any previously recorded
+// changes. Call after seeding initial files.
+func (m *FS) ResetChanges() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.writtenPaths = make(map[string]struct{})
+	m.deletedPaths = make(map[string]struct{})
+}
+
+// Changes returns sorted written and deleted file paths recorded since
+// ResetChanges. When prefix is non-empty, only paths equal to prefix or under
+// prefix+"/" are returned.
+func (m *FS) Changes(prefix string) Changes {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	cleanPrefix := ""
+	if prefix != "" {
+		cleanPrefix = gobashfs.Clean(translateOpenName(prefix))
+	}
+	match := func(p string) bool {
+		if cleanPrefix == "" || cleanPrefix == "/" {
+			return true
+		}
+		return p == cleanPrefix || strings.HasPrefix(p, cleanPrefix+"/")
+	}
+	var out Changes
+	for p := range m.writtenPaths {
+		if match(p) {
+			out.Written = append(out.Written, p)
+		}
+	}
+	for p := range m.deletedPaths {
+		if match(p) {
+			out.Deleted = append(out.Deleted, p)
+		}
+	}
+	slices.Sort(out.Written)
+	slices.Sort(out.Deleted)
+	return out
+}
+
+func (m *FS) markWrittenLocked(clean string) {
+	if m.writtenPaths == nil {
+		return
+	}
+	delete(m.deletedPaths, clean)
+	m.writtenPaths[clean] = struct{}{}
+}
+
+func (m *FS) markDeletedLocked(clean string) {
+	if m.writtenPaths == nil {
+		return
+	}
+	delete(m.writtenPaths, clean)
+	m.deletedPaths[clean] = struct{}{}
+}
+
+func (m *FS) walkTreeFilesLocked(n *node, p string, fn func(string)) {
+	if m.writtenPaths == nil || n == nil {
+		return
+	}
+	if n.kind != kindDir {
+		fn(p)
+		return
+	}
+	for name, child := range n.entries {
+		childPath := p + "/" + name
+		if p == "/" {
+			childPath = "/" + name
+		}
+		m.walkTreeFilesLocked(child, childPath, fn)
+	}
 }
 
 // Seed loads the given FileInit map into the FS, creating parent
@@ -537,6 +620,7 @@ func (m *FS) OpenFile(name string, flag int, perm os.FileMode) (gobashfs.File, e
 		m.mu.Unlock()
 		return nil, gobashfs.PathError("open", name, iofs.ErrExist)
 	}
+	created := false
 	if errors.Is(err, iofs.ErrNotExist) {
 		if flag&os.O_CREATE == 0 {
 			m.mu.Unlock()
@@ -559,8 +643,10 @@ func (m *FS) OpenFile(name string, flag int, perm os.FileMode) (gobashfs.File, e
 			name:    base,
 		}
 		parent.entries[base] = n
+		created = true
 	}
 	truncWrite := flag&os.O_TRUNC != 0 && flag&(os.O_WRONLY|os.O_RDWR) != 0
+	truncated := false
 	if n.kind == kindLazy {
 		if truncWrite {
 			n.kind = kindFile
@@ -568,6 +654,7 @@ func (m *FS) OpenFile(name string, flag int, perm os.FileMode) (gobashfs.File, e
 			n.lazy = nil
 			n.size = 0
 			n.mtime = time.Now()
+			truncated = true
 		} else if err := m.materializeLazyLocked(n); err != nil {
 			m.mu.Unlock()
 			return nil, gobashfs.PathError("open", name, err)
@@ -579,6 +666,7 @@ func (m *FS) OpenFile(name string, flag int, perm os.FileMode) (gobashfs.File, e
 		n.content.mu.Unlock()
 		m.releaseBytesLocked(oldLen)
 		n.mtime = time.Now()
+		truncated = true
 	}
 	if n.kind == kindDir {
 		// Opening a directory for reading is allowed (returns 0 bytes);
@@ -589,6 +677,9 @@ func (m *FS) OpenFile(name string, flag int, perm os.FileMode) (gobashfs.File, e
 		}
 		m.mu.Unlock()
 		return &dirHandle{n: n}, nil
+	}
+	if created || truncated {
+		m.markWrittenLocked(absPath(n))
 	}
 	m.mu.Unlock()
 	h := &fileHandle{
@@ -733,6 +824,9 @@ func (m *FS) Remove(name string) error {
 	if n.kind == kindDir && len(n.entries) > 0 {
 		return gobashfs.PathError("remove", name, errors.New("directory not empty"))
 	}
+	if n.kind != kindDir {
+		m.markDeletedLocked(absPath(n))
+	}
 	delete(n.parent.entries, n.name)
 	m.releaseTree(n)
 	return nil
@@ -750,7 +844,8 @@ func (m *FS) RemoveAll(name string) error {
 		return gobashfs.PathError("remove", name, ErrProtectedPath)
 	}
 	if clean == "/" {
-		for _, child := range m.root.entries {
+		for childName, child := range m.root.entries {
+			m.walkTreeFilesLocked(child, "/"+childName, m.markDeletedLocked)
 			m.releaseTree(child)
 		}
 		m.root.entries = map[string]*node{}
@@ -763,6 +858,7 @@ func (m *FS) RemoveAll(name string) error {
 		}
 		return err
 	}
+	m.walkTreeFilesLocked(n, absPath(n), m.markDeletedLocked)
 	delete(n.parent.entries, n.name)
 	m.releaseTree(n)
 	return nil
@@ -823,15 +919,20 @@ func (m *FS) Rename(oldpath, newpath string) error {
 	if err != nil {
 		return err
 	}
+	oldAbs := absPath(src)
 	// Detach from src parent.
 	delete(src.parent.entries, src.name)
 	// Replace dst if it exists.
 	if dst := dstParent.entries[dstBase]; dst != nil {
+		m.walkTreeFilesLocked(dst, absPath(dst), m.markDeletedLocked)
 		m.releaseTree(dst)
 	}
 	src.parent = dstParent
 	src.name = dstBase
 	dstParent.entries[dstBase] = src
+	newAbs := absPath(src)
+	m.walkTreeFilesLocked(src, oldAbs, m.markDeletedLocked)
+	m.walkTreeFilesLocked(src, newAbs, m.markWrittenLocked)
 	return nil
 }
 
@@ -852,7 +953,7 @@ func (m *FS) Symlink(target, linkpath string) error {
 		return gobashfs.PathError("symlink", linkpath, iofs.ErrExist)
 	}
 	now := time.Now()
-	parent.entries[base] = &node{
+	sym := &node{
 		kind:   kindSymlink,
 		mode:   0o777 | os.ModeSymlink,
 		mtime:  now,
@@ -861,6 +962,8 @@ func (m *FS) Symlink(target, linkpath string) error {
 		parent: parent,
 		name:   base,
 	}
+	parent.entries[base] = sym
+	m.markWrittenLocked(absPath(sym))
 	return nil
 }
 
@@ -896,7 +999,7 @@ func (m *FS) Link(oldpath, newpath string) error {
 		return gobashfs.PathError("link", newpath, iofs.ErrExist)
 	}
 	now := time.Now()
-	parent.entries[base] = &node{
+	linked := &node{
 		kind:    kindFile,
 		mode:    src.mode,
 		mtime:   now,
@@ -905,6 +1008,8 @@ func (m *FS) Link(oldpath, newpath string) error {
 		parent:  parent,
 		name:    base,
 	}
+	parent.entries[base] = linked
+	m.markWrittenLocked(absPath(linked))
 	return nil
 }
 
@@ -1165,6 +1270,7 @@ func (f *fileHandle) Write(p []byte) (int, error) {
 	n := copy(f.n.content.data[f.pos:], p)
 	f.pos += int64(n)
 	f.n.mtime = time.Now()
+	f.fs.markWrittenLocked(absPath(f.n))
 	return n, nil
 }
 
@@ -1225,6 +1331,7 @@ func (f *fileHandle) Truncate(size int64) error {
 		f.n.content.data = grow
 	}
 	f.n.mtime = time.Now()
+	f.fs.markWrittenLocked(absPath(f.n))
 	return nil
 }
 
