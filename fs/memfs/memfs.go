@@ -19,10 +19,64 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	gobashfs "github.com/mark3labs/go-bash/fs"
 )
+
+// ErrByteBudgetExceeded is returned when a write or lazy materialization
+// exceeds either the per-FS or shared byte budget.
+var ErrByteBudgetExceeded = errors.New("filesystem byte budget exceeded")
+
+// ByteBudget enforces a shared byte limit across multiple FS instances.
+type ByteBudget struct {
+	limit int64
+	used  atomic.Int64
+}
+
+// NewByteBudget constructs a shared byte budget with the given non-negative limit.
+func NewByteBudget(limit int64) (*ByteBudget, error) {
+	if limit < 0 {
+		return nil, errors.New("negative filesystem byte budget")
+	}
+	return &ByteBudget{limit: limit}, nil
+}
+
+// Used returns the currently reserved bytes.
+func (b *ByteBudget) Used() int64 {
+	return b.used.Load()
+}
+
+// Reserve attempts to reserve n bytes from the budget.
+func (b *ByteBudget) Reserve(n int64) error {
+	if n <= 0 {
+		return nil
+	}
+	for {
+		cur := b.used.Load()
+		if n > b.limit-cur {
+			return ErrByteBudgetExceeded
+		}
+		if b.used.CompareAndSwap(cur, cur+n) {
+			return nil
+		}
+	}
+}
+
+// Release returns n bytes to the budget, clamping at zero.
+func (b *ByteBudget) Release(n int64) {
+	if n <= 0 {
+		return
+	}
+	for {
+		cur := b.used.Load()
+		next := max(cur-n, 0)
+		if b.used.CompareAndSwap(cur, next) {
+			return
+		}
+	}
+}
 
 // fileContent is the byte slice + metadata shared by all hard links to
 // the same underlying file. A separate type lets us share it by pointer
@@ -64,9 +118,10 @@ type FS struct {
 	root *node
 	// fsCtx is used by lazy providers when no caller context is
 	// available (e.g. via the iofs.FS reads from WalkDir).
-	fsCtx     context.Context
-	maxBytes  int64
-	usedBytes int64
+	fsCtx        context.Context
+	maxBytes     int64
+	usedBytes    int64
+	sharedBudget *ByteBudget
 }
 
 // New constructs an empty FS with a single root directory at "/".
@@ -107,6 +162,67 @@ func (m *FS) SetContext(ctx context.Context) {
 		ctx = context.Background()
 	}
 	m.fsCtx = ctx
+}
+
+// SetSharedBudget attaches a shared byte budget to this FS. Call Close when
+// done to release all bytes reserved by this FS.
+func (m *FS) SetSharedBudget(budget *ByteBudget) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.sharedBudget == budget {
+		return nil
+	}
+	if budget != nil && m.usedBytes > 0 {
+		if err := budget.Reserve(m.usedBytes); err != nil {
+			return err
+		}
+	}
+	if m.sharedBudget != nil && m.usedBytes > 0 {
+		m.sharedBudget.Release(m.usedBytes)
+	}
+	m.sharedBudget = budget
+	return nil
+}
+
+// Close clears the filesystem tree and releases any bytes reserved in the
+// attached shared ByteBudget.
+func (m *FS) Close() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.sharedBudget != nil && m.usedBytes > 0 {
+		m.sharedBudget.Release(m.usedBytes)
+	}
+	m.sharedBudget = nil
+	m.usedBytes = 0
+	m.root.entries = map[string]*node{}
+	return nil
+}
+
+func (m *FS) reserveBytesLocked(n int64) error {
+	if n <= 0 {
+		return nil
+	}
+	if m.maxBytes >= 0 && n > m.maxBytes-m.usedBytes {
+		return ErrByteBudgetExceeded
+	}
+	if m.sharedBudget != nil {
+		if err := m.sharedBudget.Reserve(n); err != nil {
+			return err
+		}
+	}
+	m.usedBytes += n
+	return nil
+}
+
+func (m *FS) releaseBytesLocked(n int64) {
+	if n <= 0 {
+		return
+	}
+	release := min(n, m.usedBytes)
+	m.usedBytes -= release
+	if m.sharedBudget != nil && release > 0 {
+		m.sharedBudget.Release(release)
+	}
 }
 
 // Seed loads the given FileInit map into the FS, creating parent
@@ -403,9 +519,10 @@ func (m *FS) OpenFile(name string, flag int, perm os.FileMode) (gobashfs.File, e
 		}
 	} else if truncWrite && n.kind == kindFile {
 		n.content.mu.Lock()
-		m.usedBytes -= int64(len(n.content.data))
+		oldLen := int64(len(n.content.data))
 		n.content.data = n.content.data[:0]
 		n.content.mu.Unlock()
+		m.releaseBytesLocked(oldLen)
 		n.mtime = time.Now()
 	}
 	if n.kind == kindDir {
@@ -461,10 +578,9 @@ func (m *FS) materializeLazyLocked(n *node) error {
 	if n.kind != kindLazy {
 		return nil
 	}
-	if m.maxBytes >= 0 && int64(len(data)) > m.maxBytes-m.usedBytes {
-		return errors.New("filesystem byte budget exceeded")
+	if err := m.reserveBytesLocked(int64(len(data))); err != nil {
+		return err
 	}
-	m.usedBytes += int64(len(data))
 	n.kind = kindFile
 	n.content = &fileContent{data: data}
 	n.lazy = nil
@@ -608,8 +724,9 @@ func (m *FS) releaseTree(n *node) {
 		walk(m.root)
 		if !referenced {
 			n.content.mu.Lock()
-			m.usedBytes -= int64(len(n.content.data))
+			dataLen := int64(len(n.content.data))
 			n.content.mu.Unlock()
+			m.releaseBytesLocked(dataLen)
 		}
 	}
 	if n.kind == kindDir {
@@ -971,10 +1088,9 @@ func (f *fileHandle) Write(p []byte) (int, error) {
 	end := f.pos + int64(len(p))
 	oldLen := int64(len(f.n.content.data))
 	if end > oldLen {
-		if f.fs.maxBytes >= 0 && end-oldLen > f.fs.maxBytes-f.fs.usedBytes {
-			return 0, errors.New("filesystem byte budget exceeded")
+		if err := f.fs.reserveBytesLocked(end - oldLen); err != nil {
+			return 0, err
 		}
-		f.fs.usedBytes += end - oldLen
 		grow := make([]byte, end)
 		copy(grow, f.n.content.data)
 		f.n.content.data = grow
@@ -1031,13 +1147,12 @@ func (f *fileHandle) Truncate(size int64) error {
 	}
 	cur := int64(len(f.n.content.data))
 	if size < cur {
-		f.fs.usedBytes -= cur - size
+		f.fs.releaseBytesLocked(cur - size)
 		f.n.content.data = f.n.content.data[:size]
 	} else if size > cur {
-		if f.fs.maxBytes >= 0 && size-cur > f.fs.maxBytes-f.fs.usedBytes {
-			return errors.New("filesystem byte budget exceeded")
+		if err := f.fs.reserveBytesLocked(size - cur); err != nil {
+			return err
 		}
-		f.fs.usedBytes += size - cur
 		grow := make([]byte, size)
 		copy(grow, f.n.content.data)
 		f.n.content.data = grow

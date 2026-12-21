@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	iofs "io/fs"
+	"math"
+	"sync"
 	"testing"
 
 	gobashfs "github.com/mark3labs/go-bash/fs"
@@ -114,5 +116,102 @@ func TestLazyMaterializeRaceWithRemove(t *testing.T) {
 	}
 	if m.usedBytes != 0 {
 		t.Fatalf("usedBytes = %d, want 0 (leaked bytes from unlinked lazy node)", m.usedBytes)
+	}
+}
+
+func TestSharedByteBudget(t *testing.T) {
+	t.Parallel()
+
+	if _, err := NewByteBudget(-1); err == nil {
+		t.Fatal("NewByteBudget(-1) succeeded, want error")
+	}
+
+	budget, err := NewByteBudget(10)
+	if err != nil {
+		t.Fatalf("NewByteBudget: %v", err)
+	}
+
+	if err := budget.Reserve(math.MaxInt64); !errors.Is(err, ErrByteBudgetExceeded) {
+		t.Fatalf("Reserve(MaxInt64) err = %v, want ErrByteBudgetExceeded", err)
+	}
+	budget.Release(100)
+	if budget.Used() != 0 {
+		t.Fatalf("budget.Used() after over-release = %d, want 0", budget.Used())
+	}
+
+	m1 := New()
+	if err := m1.SetSharedBudget(budget); err != nil {
+		t.Fatalf("SetSharedBudget m1: %v", err)
+	}
+	m2 := New()
+	if err := m2.SetSharedBudget(budget); err != nil {
+		t.Fatalf("SetSharedBudget m2: %v", err)
+	}
+
+	if err := m1.WriteFile("/a", []byte("123456"), 0o644); err != nil {
+		t.Fatalf("WriteFile m1: %v", err)
+	}
+	if budget.Used() != 6 {
+		t.Fatalf("budget.Used() = %d, want 6", budget.Used())
+	}
+
+	// Switching to a budget that cannot fit current usage must preserve old budget.
+	tiny, err := NewByteBudget(3)
+	if err != nil {
+		t.Fatalf("NewByteBudget tiny: %v", err)
+	}
+	if err := m1.SetSharedBudget(tiny); !errors.Is(err, ErrByteBudgetExceeded) {
+		t.Fatalf("SetSharedBudget(tiny) err = %v, want ErrByteBudgetExceeded", err)
+	}
+	if budget.Used() != 6 || tiny.Used() != 0 {
+		t.Fatalf("budgets after failed switch: old=%d new=%d, want 6 and 0", budget.Used(), tiny.Used())
+	}
+
+	if err := m2.WriteFile("/b", []byte("12345"), 0o644); !errors.Is(err, ErrByteBudgetExceeded) {
+		t.Fatalf("WriteFile m2 err = %v, want ErrByteBudgetExceeded", err)
+	}
+
+	if err := m1.Remove("/a"); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	if budget.Used() != 0 {
+		t.Fatalf("budget.Used() after Remove = %d, want 0", budget.Used())
+	}
+
+	if err := m2.WriteFile("/b", []byte("12345"), 0o644); err != nil {
+		t.Fatalf("WriteFile m2 after release: %v", err)
+	}
+	if err := m2.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if budget.Used() != 0 {
+		t.Fatalf("budget.Used() after Close = %d, want 0", budget.Used())
+	}
+	if _, err := m2.Stat("/b"); !errors.Is(err, iofs.ErrNotExist) {
+		t.Fatalf("Stat after Close err = %v, want ErrNotExist", err)
+	}
+}
+
+func TestByteBudgetConcurrent(t *testing.T) {
+	t.Parallel()
+
+	budget, err := NewByteBudget(100)
+	if err != nil {
+		t.Fatalf("NewByteBudget: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for range 100 {
+				if err := budget.Reserve(25); err == nil {
+					budget.Release(25)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if budget.Used() != 0 {
+		t.Fatalf("budget.Used() = %d, want 0", budget.Used())
 	}
 }
