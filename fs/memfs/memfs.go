@@ -16,13 +16,78 @@ import (
 	iofs "io/fs"
 	"os"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	gobashfs "github.com/mark3labs/go-bash/fs"
 )
+
+// ErrByteBudgetExceeded is returned when a write or lazy materialization
+// exceeds either the per-FS or shared byte budget.
+var ErrByteBudgetExceeded = errors.New("filesystem byte budget exceeded")
+
+// ErrProtectedPath is returned when Remove, RemoveAll, or Rename attempts to
+// delete, move, or overwrite a protected path or any of its ancestors.
+var ErrProtectedPath = errors.New("protected path")
+
+// ByteBudget enforces a shared byte limit across multiple FS instances.
+type ByteBudget struct {
+	limit int64
+	used  atomic.Int64
+}
+
+// NewByteBudget constructs a shared byte budget with the given non-negative limit.
+func NewByteBudget(limit int64) (*ByteBudget, error) {
+	if limit < 0 {
+		return nil, errors.New("negative filesystem byte budget")
+	}
+	return &ByteBudget{limit: limit}, nil
+}
+
+// Used returns the currently reserved bytes.
+func (b *ByteBudget) Used() int64 {
+	return b.used.Load()
+}
+
+// Reserve attempts to reserve n bytes from the budget.
+func (b *ByteBudget) Reserve(n int64) error {
+	if n <= 0 {
+		return nil
+	}
+	for {
+		cur := b.used.Load()
+		if n > b.limit-cur {
+			return ErrByteBudgetExceeded
+		}
+		if b.used.CompareAndSwap(cur, cur+n) {
+			return nil
+		}
+	}
+}
+
+// Release returns n bytes to the budget, clamping at zero.
+func (b *ByteBudget) Release(n int64) {
+	if n <= 0 {
+		return
+	}
+	for {
+		cur := b.used.Load()
+		next := max(cur-n, 0)
+		if b.used.CompareAndSwap(cur, next) {
+			return
+		}
+	}
+}
+
+// Changes records file paths created/modified or deleted since ResetChanges.
+type Changes struct {
+	Written []string
+	Deleted []string
+}
 
 // fileContent is the byte slice + metadata shared by all hard links to
 // the same underlying file. A separate type lets us share it by pointer
@@ -52,6 +117,7 @@ type node struct {
 	content *fileContent // file & lazy after materialization
 	target  string       // symlink
 	lazy    func(context.Context) ([]byte, error)
+	size    int64 // known size for unmaterialized lazy nodes
 	parent  *node
 	name    string
 	entries map[string]*node // dir
@@ -63,9 +129,13 @@ type FS struct {
 	root *node
 	// fsCtx is used by lazy providers when no caller context is
 	// available (e.g. via the iofs.FS reads from WalkDir).
-	fsCtx     context.Context
-	maxBytes  int64
-	usedBytes int64
+	fsCtx        context.Context
+	maxBytes     int64
+	usedBytes    int64
+	sharedBudget *ByteBudget
+	protected    map[string]struct{}
+	writtenPaths map[string]struct{}
+	deletedPaths map[string]struct{}
 }
 
 // New constructs an empty FS with a single root directory at "/".
@@ -95,6 +165,202 @@ func (m *FS) SetMaxBytes(limit int64) error {
 	}
 	m.maxBytes = limit
 	return nil
+}
+
+// SetContext sets the default context passed to lazy file providers.
+// Call it during setup rather than per-request on a shared FS.
+func (m *FS) SetContext(ctx context.Context) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	m.fsCtx = ctx
+}
+
+// SetSharedBudget attaches a shared byte budget to this FS. Call Close when
+// done to release all bytes reserved by this FS.
+func (m *FS) SetSharedBudget(budget *ByteBudget) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.sharedBudget == budget {
+		return nil
+	}
+	if budget != nil && m.usedBytes > 0 {
+		if err := budget.Reserve(m.usedBytes); err != nil {
+			return err
+		}
+	}
+	if m.sharedBudget != nil && m.usedBytes > 0 {
+		m.sharedBudget.Release(m.usedBytes)
+	}
+	m.sharedBudget = budget
+	return nil
+}
+
+// Close clears the filesystem tree and releases any bytes reserved in the
+// attached shared ByteBudget.
+func (m *FS) Close() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.sharedBudget != nil && m.usedBytes > 0 {
+		m.sharedBudget.Release(m.usedBytes)
+	}
+	m.sharedBudget = nil
+	m.usedBytes = 0
+	m.root.entries = map[string]*node{}
+	return nil
+}
+
+func (m *FS) reserveBytesLocked(n int64) error {
+	if n <= 0 {
+		return nil
+	}
+	if m.maxBytes >= 0 && n > m.maxBytes-m.usedBytes {
+		return ErrByteBudgetExceeded
+	}
+	if m.sharedBudget != nil {
+		if err := m.sharedBudget.Reserve(n); err != nil {
+			return err
+		}
+	}
+	m.usedBytes += n
+	return nil
+}
+
+func (m *FS) releaseBytesLocked(n int64) {
+	if n <= 0 {
+		return
+	}
+	release := min(n, m.usedBytes)
+	m.usedBytes -= release
+	if m.sharedBudget != nil && release > 0 {
+		m.sharedBudget.Release(release)
+	}
+}
+
+// SetProtectedPaths replaces the set of paths protected from Remove,
+// RemoveAll, and Rename (including deleting or moving an ancestor directory).
+// Calling with no paths clears all protected paths.
+func (m *FS) SetProtectedPaths(paths ...string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(paths) == 0 {
+		m.protected = nil
+		return
+	}
+	m.protected = make(map[string]struct{}, len(paths))
+	for _, p := range paths {
+		m.protected[gobashfs.Clean(translateOpenName(p))] = struct{}{}
+	}
+}
+
+func (m *FS) affectsProtectedLocked(clean string, includeDescendants bool) bool {
+	if len(m.protected) == 0 {
+		return false
+	}
+	matches := func(target string) bool {
+		if _, ok := m.protected[target]; ok {
+			return true
+		}
+		if !includeDescendants {
+			return false
+		}
+		if target == "/" {
+			return true
+		}
+		prefix := target + "/"
+		for p := range m.protected {
+			if strings.HasPrefix(p, prefix) {
+				return true
+			}
+		}
+		return false
+	}
+	if matches(clean) {
+		return true
+	}
+	dir := gobashfs.Dirname(clean)
+	base := gobashfs.Basename(clean)
+	parent, err := m.resolveDir(dir, MaxFollow)
+	if err != nil {
+		return false
+	}
+	return matches(gobashfs.Join(absPath(parent), base))
+}
+
+// ResetChanges enables mutation tracking and clears any previously recorded
+// changes. Call after seeding initial files.
+func (m *FS) ResetChanges() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.writtenPaths = make(map[string]struct{})
+	m.deletedPaths = make(map[string]struct{})
+}
+
+// Changes returns sorted written and deleted file paths recorded since
+// ResetChanges. When prefix is non-empty, only paths equal to prefix or under
+// prefix+"/" are returned.
+func (m *FS) Changes(prefix string) Changes {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	cleanPrefix := ""
+	if prefix != "" {
+		cleanPrefix = gobashfs.Clean(translateOpenName(prefix))
+	}
+	match := func(p string) bool {
+		if cleanPrefix == "" || cleanPrefix == "/" {
+			return true
+		}
+		return p == cleanPrefix || strings.HasPrefix(p, cleanPrefix+"/")
+	}
+	var out Changes
+	for p := range m.writtenPaths {
+		if match(p) {
+			out.Written = append(out.Written, p)
+		}
+	}
+	for p := range m.deletedPaths {
+		if match(p) {
+			out.Deleted = append(out.Deleted, p)
+		}
+	}
+	slices.Sort(out.Written)
+	slices.Sort(out.Deleted)
+	return out
+}
+
+func (m *FS) markWrittenLocked(clean string) {
+	if m.writtenPaths == nil {
+		return
+	}
+	delete(m.deletedPaths, clean)
+	m.writtenPaths[clean] = struct{}{}
+}
+
+func (m *FS) markDeletedLocked(clean string) {
+	if m.writtenPaths == nil {
+		return
+	}
+	delete(m.writtenPaths, clean)
+	m.deletedPaths[clean] = struct{}{}
+}
+
+func (m *FS) walkTreeFilesLocked(n *node, p string, fn func(string)) {
+	if m.writtenPaths == nil || n == nil {
+		return
+	}
+	if n.kind != kindDir {
+		fn(p)
+		return
+	}
+	for name, child := range n.entries {
+		childPath := p + "/" + name
+		if p == "/" {
+			childPath = "/" + name
+		}
+		m.walkTreeFilesLocked(child, childPath, fn)
+	}
 }
 
 // Seed loads the given FileInit map into the FS, creating parent
@@ -133,7 +399,7 @@ func (m *FS) Seed(files map[string]gobashfs.FileInit) error {
 			continue
 		}
 		if init.Lazy != nil {
-			if err := m.installLazy(clean, init.Lazy, mode); err != nil {
+			if err := m.installLazy(clean, init.Lazy, init.Size, mode); err != nil {
 				return err
 			}
 			continue
@@ -145,7 +411,7 @@ func (m *FS) Seed(files map[string]gobashfs.FileInit) error {
 	return nil
 }
 
-func (m *FS) installLazy(p string, lazy func(context.Context) ([]byte, error), mode os.FileMode) error {
+func (m *FS) installLazy(p string, lazy func(context.Context) ([]byte, error), size int64, mode os.FileMode) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	parent, name, err := m.lookupParent(p, true)
@@ -159,6 +425,7 @@ func (m *FS) installLazy(p string, lazy func(context.Context) ([]byte, error), m
 		mtime:  now,
 		atime:  now,
 		lazy:   lazy,
+		size:   size,
 		parent: parent,
 		name:   name,
 	}
@@ -353,6 +620,7 @@ func (m *FS) OpenFile(name string, flag int, perm os.FileMode) (gobashfs.File, e
 		m.mu.Unlock()
 		return nil, gobashfs.PathError("open", name, iofs.ErrExist)
 	}
+	created := false
 	if errors.Is(err, iofs.ErrNotExist) {
 		if flag&os.O_CREATE == 0 {
 			m.mu.Unlock()
@@ -375,13 +643,30 @@ func (m *FS) OpenFile(name string, flag int, perm os.FileMode) (gobashfs.File, e
 			name:    base,
 		}
 		parent.entries[base] = n
+		created = true
 	}
-	// Materialize lazy node on first open.
+	truncWrite := flag&os.O_TRUNC != 0 && flag&(os.O_WRONLY|os.O_RDWR) != 0
+	truncated := false
 	if n.kind == kindLazy {
-		if err := m.materializeLazy(n); err != nil {
+		if truncWrite {
+			n.kind = kindFile
+			n.content = &fileContent{}
+			n.lazy = nil
+			n.size = 0
+			n.mtime = time.Now()
+			truncated = true
+		} else if err := m.materializeLazyLocked(n); err != nil {
 			m.mu.Unlock()
 			return nil, gobashfs.PathError("open", name, err)
 		}
+	} else if truncWrite && n.kind == kindFile {
+		n.content.mu.Lock()
+		oldLen := int64(len(n.content.data))
+		n.content.data = n.content.data[:0]
+		n.content.mu.Unlock()
+		m.releaseBytesLocked(oldLen)
+		n.mtime = time.Now()
+		truncated = true
 	}
 	if n.kind == kindDir {
 		// Opening a directory for reading is allowed (returns 0 bytes);
@@ -393,12 +678,8 @@ func (m *FS) OpenFile(name string, flag int, perm os.FileMode) (gobashfs.File, e
 		m.mu.Unlock()
 		return &dirHandle{n: n}, nil
 	}
-	if flag&os.O_TRUNC != 0 && (flag&(os.O_WRONLY|os.O_RDWR) != 0) {
-		n.content.mu.Lock()
-		m.usedBytes -= int64(len(n.content.data))
-		n.content.data = n.content.data[:0]
-		n.content.mu.Unlock()
-		n.mtime = time.Now()
+	if created || truncated {
+		m.markWrittenLocked(absPath(n))
 	}
 	m.mu.Unlock()
 	h := &fileHandle{
@@ -413,21 +694,43 @@ func (m *FS) OpenFile(name string, flag int, perm os.FileMode) (gobashfs.File, e
 	return h, nil
 }
 
-func (m *FS) materializeLazy(n *node) error {
+func (m *FS) isAttachedLocked(n *node) bool {
+	for cur := n; cur != m.root; cur = cur.parent {
+		if cur == nil || cur.parent == nil || cur.parent.entries[cur.name] != cur {
+			return false
+		}
+	}
+	return true
+}
+
+// materializeLazyLocked drops m.mu while calling n.lazy and re-acquires it
+// before committing content. Returns iofs.ErrNotExist if n was unlinked
+// while unlocked.
+func (m *FS) materializeLazyLocked(n *node) error {
 	if n.kind != kindLazy {
 		return nil
 	}
-	data, err := n.lazy(m.fsCtx)
+	lazyFn := n.lazy
+	ctx := m.fsCtx
+	m.mu.Unlock()
+	data, err := lazyFn(ctx)
+	m.mu.Lock()
 	if err != nil {
 		return err
 	}
-	if m.maxBytes >= 0 && int64(len(data)) > m.maxBytes-m.usedBytes {
-		return errors.New("filesystem byte budget exceeded")
+	if !m.isAttachedLocked(n) {
+		return iofs.ErrNotExist
 	}
-	m.usedBytes += int64(len(data))
+	if n.kind != kindLazy {
+		return nil
+	}
+	if err := m.reserveBytesLocked(int64(len(data))); err != nil {
+		return err
+	}
 	n.kind = kindFile
 	n.content = &fileContent{data: data}
 	n.lazy = nil
+	n.size = 0
 	return nil
 }
 
@@ -507,6 +810,9 @@ func (m *FS) Remove(name string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	clean := gobashfs.Clean(translateOpenName(name))
+	if m.affectsProtectedLocked(clean, false) {
+		return gobashfs.PathError("remove", name, ErrProtectedPath)
+	}
 	if clean == "/" {
 		return gobashfs.PathError("remove", name, errors.New("cannot remove root"))
 	}
@@ -517,6 +823,9 @@ func (m *FS) Remove(name string) error {
 	}
 	if n.kind == kindDir && len(n.entries) > 0 {
 		return gobashfs.PathError("remove", name, errors.New("directory not empty"))
+	}
+	if n.kind != kindDir {
+		m.markDeletedLocked(absPath(n))
 	}
 	delete(n.parent.entries, n.name)
 	m.releaseTree(n)
@@ -531,8 +840,12 @@ func (m *FS) RemoveAll(name string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	clean := gobashfs.Clean(translateOpenName(name))
+	if m.affectsProtectedLocked(clean, true) {
+		return gobashfs.PathError("remove", name, ErrProtectedPath)
+	}
 	if clean == "/" {
-		for _, child := range m.root.entries {
+		for childName, child := range m.root.entries {
+			m.walkTreeFilesLocked(child, "/"+childName, m.markDeletedLocked)
 			m.releaseTree(child)
 		}
 		m.root.entries = map[string]*node{}
@@ -545,6 +858,7 @@ func (m *FS) RemoveAll(name string) error {
 		}
 		return err
 	}
+	m.walkTreeFilesLocked(n, absPath(n), m.markDeletedLocked)
 	delete(n.parent.entries, n.name)
 	m.releaseTree(n)
 	return nil
@@ -567,8 +881,9 @@ func (m *FS) releaseTree(n *node) {
 		walk(m.root)
 		if !referenced {
 			n.content.mu.Lock()
-			m.usedBytes -= int64(len(n.content.data))
+			dataLen := int64(len(n.content.data))
 			n.content.mu.Unlock()
+			m.releaseBytesLocked(dataLen)
 		}
 	}
 	if n.kind == kindDir {
@@ -590,6 +905,12 @@ func (m *FS) Rename(oldpath, newpath string) error {
 	defer m.mu.Unlock()
 	srcClean := gobashfs.Clean(translateOpenName(oldpath))
 	dstClean := gobashfs.Clean(translateOpenName(newpath))
+	if m.affectsProtectedLocked(srcClean, true) {
+		return gobashfs.PathError("rename", oldpath, ErrProtectedPath)
+	}
+	if m.affectsProtectedLocked(dstClean, true) {
+		return gobashfs.PathError("rename", newpath, ErrProtectedPath)
+	}
 	src, err := m.resolveNode(srcClean, false, MaxFollow)
 	if err != nil {
 		return err
@@ -598,15 +919,20 @@ func (m *FS) Rename(oldpath, newpath string) error {
 	if err != nil {
 		return err
 	}
+	oldAbs := absPath(src)
 	// Detach from src parent.
 	delete(src.parent.entries, src.name)
 	// Replace dst if it exists.
 	if dst := dstParent.entries[dstBase]; dst != nil {
+		m.walkTreeFilesLocked(dst, absPath(dst), m.markDeletedLocked)
 		m.releaseTree(dst)
 	}
 	src.parent = dstParent
 	src.name = dstBase
 	dstParent.entries[dstBase] = src
+	newAbs := absPath(src)
+	m.walkTreeFilesLocked(src, oldAbs, m.markDeletedLocked)
+	m.walkTreeFilesLocked(src, newAbs, m.markWrittenLocked)
 	return nil
 }
 
@@ -627,7 +953,7 @@ func (m *FS) Symlink(target, linkpath string) error {
 		return gobashfs.PathError("symlink", linkpath, iofs.ErrExist)
 	}
 	now := time.Now()
-	parent.entries[base] = &node{
+	sym := &node{
 		kind:   kindSymlink,
 		mode:   0o777 | os.ModeSymlink,
 		mtime:  now,
@@ -636,6 +962,8 @@ func (m *FS) Symlink(target, linkpath string) error {
 		parent: parent,
 		name:   base,
 	}
+	parent.entries[base] = sym
+	m.markWrittenLocked(absPath(sym))
 	return nil
 }
 
@@ -659,7 +987,7 @@ func (m *FS) Link(oldpath, newpath string) error {
 		return gobashfs.PathError("link", oldpath, gobashfs.ErrIsDirectory)
 	}
 	if src.kind == kindLazy {
-		if err := m.materializeLazy(src); err != nil {
+		if err := m.materializeLazyLocked(src); err != nil {
 			return gobashfs.PathError("link", oldpath, err)
 		}
 	}
@@ -671,7 +999,7 @@ func (m *FS) Link(oldpath, newpath string) error {
 		return gobashfs.PathError("link", newpath, iofs.ErrExist)
 	}
 	now := time.Now()
-	parent.entries[base] = &node{
+	linked := &node{
 		kind:    kindFile,
 		mode:    src.mode,
 		mtime:   now,
@@ -680,6 +1008,8 @@ func (m *FS) Link(oldpath, newpath string) error {
 		parent:  parent,
 		name:    base,
 	}
+	parent.entries[base] = linked
+	m.markWrittenLocked(absPath(linked))
 	return nil
 }
 
@@ -856,7 +1186,7 @@ func newFileInfo(n *node) os.FileInfo {
 		fi.size = int64(len(n.target))
 		fi.mode |= os.ModeSymlink
 	case kindLazy:
-		// Size is 0 until materialized; cheap, deterministic answer.
+		fi.size = n.size
 	}
 	return fi
 }
@@ -930,10 +1260,9 @@ func (f *fileHandle) Write(p []byte) (int, error) {
 	end := f.pos + int64(len(p))
 	oldLen := int64(len(f.n.content.data))
 	if end > oldLen {
-		if f.fs.maxBytes >= 0 && end-oldLen > f.fs.maxBytes-f.fs.usedBytes {
-			return 0, errors.New("filesystem byte budget exceeded")
+		if err := f.fs.reserveBytesLocked(end - oldLen); err != nil {
+			return 0, err
 		}
-		f.fs.usedBytes += end - oldLen
 		grow := make([]byte, end)
 		copy(grow, f.n.content.data)
 		f.n.content.data = grow
@@ -941,6 +1270,7 @@ func (f *fileHandle) Write(p []byte) (int, error) {
 	n := copy(f.n.content.data[f.pos:], p)
 	f.pos += int64(n)
 	f.n.mtime = time.Now()
+	f.fs.markWrittenLocked(absPath(f.n))
 	return n, nil
 }
 
@@ -990,18 +1320,18 @@ func (f *fileHandle) Truncate(size int64) error {
 	}
 	cur := int64(len(f.n.content.data))
 	if size < cur {
-		f.fs.usedBytes -= cur - size
+		f.fs.releaseBytesLocked(cur - size)
 		f.n.content.data = f.n.content.data[:size]
 	} else if size > cur {
-		if f.fs.maxBytes >= 0 && size-cur > f.fs.maxBytes-f.fs.usedBytes {
-			return errors.New("filesystem byte budget exceeded")
+		if err := f.fs.reserveBytesLocked(size - cur); err != nil {
+			return err
 		}
-		f.fs.usedBytes += size - cur
 		grow := make([]byte, size)
 		copy(grow, f.n.content.data)
 		f.n.content.data = grow
 	}
 	f.n.mtime = time.Now()
+	f.fs.markWrittenLocked(absPath(f.n))
 	return nil
 }
 
