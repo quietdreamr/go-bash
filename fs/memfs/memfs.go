@@ -29,6 +29,10 @@ import (
 // exceeds either the per-FS or shared byte budget.
 var ErrByteBudgetExceeded = errors.New("filesystem byte budget exceeded")
 
+// ErrProtectedPath is returned when Remove, RemoveAll, or Rename attempts to
+// delete, move, or overwrite a protected path or any of its ancestors.
+var ErrProtectedPath = errors.New("protected path")
+
 // ByteBudget enforces a shared byte limit across multiple FS instances.
 type ByteBudget struct {
 	limit int64
@@ -122,6 +126,7 @@ type FS struct {
 	maxBytes     int64
 	usedBytes    int64
 	sharedBudget *ByteBudget
+	protected    map[string]struct{}
 }
 
 // New constructs an empty FS with a single root directory at "/".
@@ -223,6 +228,56 @@ func (m *FS) releaseBytesLocked(n int64) {
 	if m.sharedBudget != nil && release > 0 {
 		m.sharedBudget.Release(release)
 	}
+}
+
+// SetProtectedPaths replaces the set of paths protected from Remove,
+// RemoveAll, and Rename (including deleting or moving an ancestor directory).
+// Calling with no paths clears all protected paths.
+func (m *FS) SetProtectedPaths(paths ...string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(paths) == 0 {
+		m.protected = nil
+		return
+	}
+	m.protected = make(map[string]struct{}, len(paths))
+	for _, p := range paths {
+		m.protected[gobashfs.Clean(translateOpenName(p))] = struct{}{}
+	}
+}
+
+func (m *FS) affectsProtectedLocked(clean string, includeDescendants bool) bool {
+	if len(m.protected) == 0 {
+		return false
+	}
+	matches := func(target string) bool {
+		if _, ok := m.protected[target]; ok {
+			return true
+		}
+		if !includeDescendants {
+			return false
+		}
+		if target == "/" {
+			return true
+		}
+		prefix := target + "/"
+		for p := range m.protected {
+			if strings.HasPrefix(p, prefix) {
+				return true
+			}
+		}
+		return false
+	}
+	if matches(clean) {
+		return true
+	}
+	dir := gobashfs.Dirname(clean)
+	base := gobashfs.Basename(clean)
+	parent, err := m.resolveDir(dir, MaxFollow)
+	if err != nil {
+		return false
+	}
+	return matches(gobashfs.Join(absPath(parent), base))
 }
 
 // Seed loads the given FileInit map into the FS, creating parent
@@ -664,6 +719,9 @@ func (m *FS) Remove(name string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	clean := gobashfs.Clean(translateOpenName(name))
+	if m.affectsProtectedLocked(clean, false) {
+		return gobashfs.PathError("remove", name, ErrProtectedPath)
+	}
 	if clean == "/" {
 		return gobashfs.PathError("remove", name, errors.New("cannot remove root"))
 	}
@@ -688,6 +746,9 @@ func (m *FS) RemoveAll(name string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	clean := gobashfs.Clean(translateOpenName(name))
+	if m.affectsProtectedLocked(clean, true) {
+		return gobashfs.PathError("remove", name, ErrProtectedPath)
+	}
 	if clean == "/" {
 		for _, child := range m.root.entries {
 			m.releaseTree(child)
@@ -748,6 +809,12 @@ func (m *FS) Rename(oldpath, newpath string) error {
 	defer m.mu.Unlock()
 	srcClean := gobashfs.Clean(translateOpenName(oldpath))
 	dstClean := gobashfs.Clean(translateOpenName(newpath))
+	if m.affectsProtectedLocked(srcClean, true) {
+		return gobashfs.PathError("rename", oldpath, ErrProtectedPath)
+	}
+	if m.affectsProtectedLocked(dstClean, true) {
+		return gobashfs.PathError("rename", newpath, ErrProtectedPath)
+	}
 	src, err := m.resolveNode(srcClean, false, MaxFollow)
 	if err != nil {
 		return err

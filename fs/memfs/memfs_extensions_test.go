@@ -215,3 +215,60 @@ func TestByteBudgetConcurrent(t *testing.T) {
 		t.Fatalf("budget.Used() = %d, want 0", budget.Used())
 	}
 }
+
+func TestProtectedPaths(t *testing.T) {
+	t.Parallel()
+
+	m := New()
+	if err := m.MkdirAll("/workspace/nested", 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := m.MkdirAll("/tmp", 0o755); err != nil {
+		t.Fatalf("MkdirAll /tmp: %v", err)
+	}
+	m.SetProtectedPaths("/workspace/nested")
+
+	// Direct operations on protected path.
+	if err := m.Remove("/workspace/nested"); !errors.Is(err, ErrProtectedPath) {
+		t.Fatalf("Remove /workspace/nested err = %v, want ErrProtectedPath", err)
+	}
+	if err := m.Rename("/workspace/nested", "/tmp/x"); !errors.Is(err, ErrProtectedPath) {
+		t.Fatalf("Rename /workspace/nested err = %v, want ErrProtectedPath", err)
+	}
+	if err := m.Rename("/tmp", "/workspace/nested"); !errors.Is(err, ErrProtectedPath) {
+		t.Fatalf("Rename onto /workspace/nested err = %v, want ErrProtectedPath", err)
+	}
+
+	// Ancestor operations must also be blocked.
+	if err := m.RemoveAll("/workspace"); !errors.Is(err, ErrProtectedPath) {
+		t.Fatalf("RemoveAll ancestor /workspace err = %v, want ErrProtectedPath", err)
+	}
+	if err := m.RemoveAll("/"); !errors.Is(err, ErrProtectedPath) {
+		t.Fatalf("RemoveAll / with nested protected path err = %v, want ErrProtectedPath", err)
+	}
+	if err := m.Rename("/workspace", "/tmp/moved"); !errors.Is(err, ErrProtectedPath) {
+		t.Fatalf("Rename ancestor /workspace err = %v, want ErrProtectedPath", err)
+	}
+
+	// Parent symlink traversal must not bypass protection.
+	if err := m.Symlink("/", "/tmp/root"); err != nil {
+		t.Fatalf("Symlink /tmp/root: %v", err)
+	}
+	if err := m.RemoveAll("/tmp/root/workspace"); !errors.Is(err, ErrProtectedPath) {
+		t.Fatalf("RemoveAll via parent symlink err = %v, want ErrProtectedPath", err)
+	}
+
+	// Removing a symlink pointing to a protected path removes only the symlink.
+	if err := m.Symlink("/workspace/nested", "/tmp/ws"); err != nil {
+		t.Fatalf("Symlink /tmp/ws: %v", err)
+	}
+	if err := m.Remove("/tmp/ws"); err != nil {
+		t.Fatalf("Remove symlink to protected path err = %v", err)
+	}
+
+	// SetProtectedPaths replaces previous set; empty clears protection.
+	m.SetProtectedPaths()
+	if err := m.Remove("/workspace/nested"); err != nil {
+		t.Fatalf("Remove after clearing protection err = %v", err)
+	}
+}
